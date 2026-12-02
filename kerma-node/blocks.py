@@ -84,6 +84,108 @@ def validate_block_header(block: Any, blockid: str, now: Optional[float] = None)
         raise KermaError('INVALID_BLOCK_TIMESTAMP', f'created {block["created"]} is in the future')
 
 
+def validate_block_partial(block: Dict[str, Any], object_db) -> List[str]:
+    """Perform all block checks possible with currently known objects in object_db.
+
+    Returns the deduplicated list of unknown referenced object ids (previd and
+    missing txids). Raises KermaError on any violation detectable from the known
+    parent and/or known transactions.
+    """
+    missing: List[str] = []
+    previd = block['previd']
+    parent_height: Optional[int] = None
+
+    if previd is not None:
+        parent = object_db.get(previd)
+        if parent is None:
+            missing.append(previd)
+        else:
+            if not isinstance(parent, dict) or parent.get('type') != 'block':
+                raise _format_error(f'previd {previd} does not refer to a block')
+            if block['created'] <= parent['created']:
+                raise KermaError(
+                    'INVALID_BLOCK_TIMESTAMP',
+                    f'created {block["created"]} is not later than the parent ({parent["created"]})',
+                )
+            get_state = getattr(object_db, 'get_block_state', None)
+            state = get_state(previd) if get_state is not None else None
+            if state is not None:
+                parent_height = state[0]
+
+    coinbase = None
+    coinbase_id = None
+    known_txs: List[Optional[Dict[str, Any]]] = []
+    all_txs_known = True
+
+    for i, txid in enumerate(block['txids']):
+        obj = object_db.get(txid)
+        if obj is None:
+            all_txs_known = False
+            if txid not in missing:
+                missing.append(txid)
+            known_txs.append(None)
+            continue
+
+        if not isinstance(obj, dict) or obj.get('type') != 'transaction':
+            raise _format_error(f'txid {txid} does not refer to a transaction')
+
+        if is_coinbase(obj):
+            if coinbase is not None:
+                raise KermaError('INVALID_BLOCK_COINBASE', 'Block contains more than one coinbase transaction')
+            if i != 0:
+                raise KermaError('INVALID_BLOCK_COINBASE', 'Coinbase transaction is not at index 0')
+            if len(obj['outputs']) != 1:
+                raise KermaError('INVALID_BLOCK_COINBASE', 'Coinbase transaction must have exactly one output')
+            if parent_height is not None and obj['height'] != parent_height + 1:
+                raise KermaError(
+                    'INVALID_BLOCK_COINBASE',
+                    f'Coinbase height {obj["height"]} does not match block height {parent_height + 1}',
+                )
+            coinbase = obj
+            coinbase_id = txid
+
+        known_txs.append(obj)
+
+    if all_txs_known:
+        seen_spent: Set[Outpoint] = set()
+        fees = 0
+        all_inputs_known = True
+        for txid, tx in zip(block['txids'], known_txs):
+            if tx is coinbase:
+                continue
+            input_sum = 0
+            for inp in tx['inputs']:
+                outpoint = (inp['outpoint']['txid'], inp['outpoint']['index'])
+                if coinbase_id is not None and outpoint[0] == coinbase_id:
+                    raise KermaError(
+                        'INVALID_TX_OUTPOINT',
+                        f'Transaction {txid} spends the coinbase of the same block',
+                    )
+                if outpoint in seen_spent:
+                    raise KermaError(
+                        'INVALID_TX_OUTPOINT',
+                        f'Transaction {txid} spends {outpoint[0]}:{outpoint[1]} more than once in block',
+                    )
+                seen_spent.add(outpoint)
+                prev_tx = object_db.get(outpoint[0])
+                if prev_tx is None:
+                    all_inputs_known = False
+                else:
+                    input_sum += prev_tx['outputs'][outpoint[1]]['value']
+            if all_inputs_known:
+                fees += input_sum - sum(out['value'] for out in tx['outputs'])
+
+        if coinbase is not None and all_inputs_known:
+            value = coinbase['outputs'][0]['value']
+            if value > BLOCK_REWARD + fees:
+                raise KermaError(
+                    'INVALID_BLOCK_COINBASE',
+                    f'Coinbase output {value} exceeds block reward plus fees ({BLOCK_REWARD + fees})',
+                )
+
+    return missing
+
+
 # ---------- Execution ----------
 
 def execute_block(

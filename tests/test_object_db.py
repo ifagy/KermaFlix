@@ -7,10 +7,10 @@ import unittest
 import helpers  # noqa: F401  (sets up the import path)
 from helpers import (
     EXAMPLE_BLOCK, EXAMPLE_BLOCK_ID, EXAMPLE_CB_H1_ID, EXAMPLE_COINBASE, EXAMPLE_COINBASE_ID,
-    EXAMPLE_TX, EXAMPLE_TX_ID,
+    EXAMPLE_TX, EXAMPLE_TX_ID, GENESIS_CREATED, make_block,
 )
 from object_db import ObjectDB
-from objects import GENESIS_BLOCK, GENESIS_ID
+from objects import GENESIS_BLOCK, GENESIS_ID, object_id
 
 
 class ObjectDBTest(unittest.TestCase):
@@ -81,6 +81,44 @@ class ObjectDBTest(unittest.TestCase):
         self.db = ObjectDB(self.path)
         self.assertEqual(self.db.get_block_state(EXAMPLE_BLOCK_ID), (1, {(EXAMPLE_CB_H1_ID, 0)}))
         self.assertEqual(self.db.get_block_state(GENESIS_ID), (0, set()))
+
+    # ---------- Chain tip (Task 4) ----------
+
+    def test_chaintip_starts_at_genesis(self):
+        self.assertEqual(self.db.get_chaintip(), (GENESIS_ID, 0))
+
+    def test_chaintip_updates_on_longer_chain_and_keeps_first_on_tie(self):
+        b1 = make_block([], previd=GENESIS_ID, created=GENESIS_CREATED + 1, do_mine=False, note='a1')
+        b1_id = self.db.put_block(b1, 1, set())
+        self.assertEqual(self.db.get_chaintip(), (b1_id, 1))
+
+        # Equal height: first-seen tip stays.
+        b1_tie = make_block([], previd=GENESIS_ID, created=GENESIS_CREATED + 2, do_mine=False, note='b1')
+        b1_tie_id = self.db.put_block(b1_tie, 1, set())
+        self.assertEqual(self.db.get_chaintip(), (b1_id, 1))
+
+        # Fork becomes strictly longer: new tip wins and survives restart.
+        b2 = make_block([], previd=b1_tie_id, created=GENESIS_CREATED + 3, do_mine=False, note='b2')
+        b2_id = self.db.put_block(b2, 2, set())
+        self.assertEqual(self.db.get_chaintip(), (b2_id, 2))
+
+        # Shorter block does not replace tip.
+        b1_short = make_block([], previd=GENESIS_ID, created=GENESIS_CREATED + 4, do_mine=False, note='c1')
+        self.db.put_block(b1_short, 1, set())
+        self.assertEqual(self.db.get_chaintip(), (b2_id, 2))
+
+        self.db.close()
+        self.db = ObjectDB(self.path)
+        self.assertEqual(self.db.get_chaintip(), (b2_id, 2))
+
+    def test_chaintip_tie_survives_restart(self):
+        b1 = make_block([], previd=GENESIS_ID, created=GENESIS_CREATED + 1, do_mine=False, note='first')
+        b1_id = self.db.put_block(b1, 1, set())
+        b1_tie = make_block([], previd=GENESIS_ID, created=GENESIS_CREATED + 2, do_mine=False, note='second')
+        self.db.put_block(b1_tie, 1, set())
+        self.db.close()
+        self.db = ObjectDB(self.path)
+        self.assertEqual(self.db.get_chaintip(), (b1_id, 1))
 
 
 if __name__ == '__main__':

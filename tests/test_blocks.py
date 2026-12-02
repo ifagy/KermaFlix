@@ -9,7 +9,8 @@ from helpers import (
     GENESIS_CREATED, DictDB, Wallet, coinbase, make_block, mine, spend, unmine,
 )
 from blocks import (
-    TARGET, execute_block, has_valid_pow, validate_block_header, validate_block_syntax,
+    TARGET, execute_block, has_valid_pow, validate_block_header, validate_block_partial,
+    validate_block_syntax,
 )
 from objects import GENESIS_BLOCK, GENESIS_ID, KermaError, object_id
 
@@ -143,6 +144,16 @@ class BlockHeaderTest(unittest.TestCase):
         block = valid_block()
         block['extra'] = 1
         self.assertHeaderError(block, 'INVALID_FORMAT')
+
+    def test_future_timestamp_rejected_when_now_given(self):
+        block = make_block(created=NOW + 1)
+        with self.assertRaises(KermaError) as ctx:
+            validate_block_header(block, object_id(block), now=NOW)
+        self.assertEqual(ctx.exception.name, 'INVALID_BLOCK_TIMESTAMP')
+
+    def test_timestamp_equal_to_now_accepted(self):
+        block = make_block(created=NOW)
+        validate_block_header(block, object_id(block), now=NOW)
 
 
 class ExecuteBlockTest(unittest.TestCase):
@@ -315,6 +326,92 @@ class ExecuteBlockTest(unittest.TestCase):
         tx = spend([(self.cb1_id, 0, self.alice)], [(self.bob.pubkey, 60)])  # fee 40
         cb = coinbase(self.bob.pubkey, BLOCK_REWARD + 41, height=2)
         self.assertError([cb, tx], 'INVALID_BLOCK_COINBASE')
+
+
+class ValidateBlockPartialTest(unittest.TestCase):
+    """Tests for early partial block validation when some referenced objects are missing."""
+
+    def setUp(self):
+        self.alice = Wallet()
+        self.bob = Wallet()
+        self.cb1 = coinbase(self.alice.pubkey, value=100, height=1)
+        self.cb1_id = object_id(self.cb1)
+        self.parent = make_block([self.cb1_id], created=GENESIS_CREATED + 10, do_mine=False)
+        self.parent_id = object_id(self.parent)
+        self.db = DictDB(GENESIS_BLOCK, self.cb1)
+        self.db.set_block_state(self.parent, 1, {(self.cb1_id, 0)})
+
+    def assertPartialError(self, block, name):
+        with self.assertRaises(KermaError) as ctx:
+            validate_block_partial(block, self.db)
+        self.assertEqual(ctx.exception.name, name, ctx.exception.msg)
+
+    def test_returns_missing_parent_and_deduplicated_txids(self):
+        missing_parent = 'aa' * 32
+        missing_tx = 'bb' * 32
+        block = make_block([self.cb1_id, missing_tx, missing_tx], previd=missing_parent, do_mine=False)
+        self.assertEqual(validate_block_partial(block, self.db), [missing_parent, missing_tx])
+
+    def test_known_non_tx_in_txids_rejected(self):
+        block = make_block([GENESIS_ID, 'bb' * 32], previd='aa' * 32, do_mine=False)
+        self.assertPartialError(block, 'INVALID_FORMAT')
+
+    def test_misplaced_coinbase_rejected_while_other_objects_missing(self):
+        cb2 = coinbase(self.bob.pubkey, BLOCK_REWARD, height=2)
+        self.db.add(cb2)
+        block = make_block(['bb' * 32, object_id(cb2)], previd='aa' * 32, do_mine=False)
+        self.assertPartialError(block, 'INVALID_BLOCK_COINBASE')
+
+    def test_duplicate_coinbase_rejected_while_parent_missing(self):
+        cb2 = coinbase(self.bob.pubkey, 1, height=2)
+        cb3 = coinbase(self.alice.pubkey, 1, height=2)
+        self.db.add(cb2, cb3)
+        block = make_block([object_id(cb2), object_id(cb3)], previd='aa' * 32, do_mine=False)
+        self.assertPartialError(block, 'INVALID_BLOCK_COINBASE')
+
+    def test_coinbase_wrong_output_count_rejected_while_parent_missing(self):
+        cb = coinbase(self.bob.pubkey, 1, height=2)
+        cb['outputs'] = []
+        self.db.add(cb)
+        block = make_block([object_id(cb)], previd='aa' * 32, do_mine=False)
+        self.assertPartialError(block, 'INVALID_BLOCK_COINBASE')
+
+    def test_known_parent_wrong_coinbase_height_rejected_while_tx_missing(self):
+        cb = coinbase(self.bob.pubkey, BLOCK_REWARD, height=5)
+        self.db.add(cb)
+        block = make_block(
+            [object_id(cb), 'bb' * 32], previd=self.parent_id,
+            created=self.parent['created'] + 1, do_mine=False,
+        )
+        self.assertPartialError(block, 'INVALID_BLOCK_COINBASE')
+
+    def test_unknown_parent_all_txs_known_greedy_coinbase_rejected(self):
+        tx = spend([(self.cb1_id, 0, self.alice)], [(self.bob.pubkey, 60)])  # fee 40
+        cb = coinbase(self.bob.pubkey, BLOCK_REWARD + 41, height=2)
+        self.db.add(tx, cb)
+        block = make_block([object_id(cb), object_id(tx)], previd='aa' * 32, do_mine=False)
+        self.assertPartialError(block, 'INVALID_BLOCK_COINBASE')
+
+    def test_unknown_parent_all_txs_known_valid_coinbase_returns_parent(self):
+        tx = spend([(self.cb1_id, 0, self.alice)], [(self.bob.pubkey, 60)])  # fee 40
+        cb = coinbase(self.bob.pubkey, BLOCK_REWARD + 40, height=2)
+        self.db.add(tx, cb)
+        block = make_block([object_id(cb), object_id(tx)], previd='aa' * 32, do_mine=False)
+        self.assertEqual(validate_block_partial(block, self.db), ['aa' * 32])
+
+    def test_unknown_parent_all_txs_known_same_block_coinbase_spend_rejected(self):
+        cb = coinbase(self.alice.pubkey, BLOCK_REWARD, height=2)
+        tx = spend([(object_id(cb), 0, self.alice)], [(self.bob.pubkey, 10)])
+        self.db.add(cb, tx)
+        block = make_block([object_id(cb), object_id(tx)], previd='aa' * 32, do_mine=False)
+        self.assertPartialError(block, 'INVALID_TX_OUTPOINT')
+
+    def test_unknown_parent_all_txs_known_duplicate_spend_rejected(self):
+        tx1 = spend([(self.cb1_id, 0, self.alice)], [(self.bob.pubkey, 40)])
+        tx2 = spend([(self.cb1_id, 0, self.alice)], [(self.alice.pubkey, 40)])
+        self.db.add(tx1, tx2)
+        block = make_block([object_id(tx1), object_id(tx2)], previd='aa' * 32, do_mine=False)
+        self.assertPartialError(block, 'INVALID_TX_OUTPOINT')
 
 
 if __name__ == '__main__':

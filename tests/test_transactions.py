@@ -306,6 +306,66 @@ class TransactionValidationTest(unittest.TestCase):
         )
         self.assertError(tx, 'INVALID_TX_CONSERVATION')
 
+    # --- partial validation (missing_ok=True, Task 4) ---
+
+    def test_partial_returns_deduplicated_missing_txids(self):
+        cb2 = coinbase(self.bob.pubkey, value=50, height=1)
+        cb2_id = object_id(cb2)
+        unknown_a, unknown_b = 'aa' * 32, 'bb' * 32
+        tx = spend(
+            [(unknown_a, 0, self.alice), (unknown_b, 0, self.alice), (unknown_a, 1, self.bob)],
+            [(self.bob.pubkey, 10)],
+        )
+        missing = validate_transaction(tx, self.db, missing_ok=True)
+        self.assertEqual(missing, [unknown_a, unknown_b])
+        self.db.add(cb2)
+        tx2 = spend([(cb2_id, 0, self.bob), (unknown_a, 0, self.alice)], [(self.alice.pubkey, 10)])
+        self.assertEqual(validate_transaction(tx2, self.db, missing_ok=True), [unknown_a])
+
+    def test_partial_catches_bad_signature_on_known_input_while_other_missing(self):
+        tx = spend(
+            [('aa' * 32, 0, self.alice), (self.cb_id, 0, self.bob)],
+            [(self.bob.pubkey, 10)],
+        )
+        with self.assertRaises(KermaError) as ctx:
+            validate_transaction(tx, self.db, missing_ok=True)
+        self.assertEqual(ctx.exception.name, 'INVALID_TX_SIGNATURE')
+
+    def test_partial_catches_invalid_outpoint_index_while_other_missing(self):
+        tx = spend(
+            [('aa' * 32, 0, self.alice), (self.cb_id, 5, self.alice)],
+            [(self.bob.pubkey, 10)],
+        )
+        with self.assertRaises(KermaError) as ctx:
+            validate_transaction(tx, self.db, missing_ok=True)
+        self.assertEqual(ctx.exception.name, 'INVALID_TX_OUTPOINT')
+
+    def test_partial_catches_block_ref_while_other_missing(self):
+        tx = spend(
+            [(GENESIS_ID, 0, self.alice), ('aa' * 32, 0, self.alice)],
+            [(self.bob.pubkey, 10)],
+        )
+        with self.assertRaises(KermaError) as ctx:
+            validate_transaction(tx, self.db, missing_ok=True)
+        self.assertEqual(ctx.exception.name, 'INVALID_FORMAT')
+
+    def test_partial_catches_duplicate_outpoint_even_if_unknown(self):
+        tx = spend(
+            [('aa' * 32, 0, self.alice), ('aa' * 32, 0, self.alice)],
+            [(self.bob.pubkey, 10)],
+        )
+        with self.assertRaises(KermaError) as ctx:
+            validate_transaction(tx, self.db, missing_ok=True)
+        self.assertEqual(ctx.exception.name, 'INVALID_TX_CONSERVATION')
+
+    def test_partial_skips_conservation_while_inputs_missing(self):
+        # Outputs exceed the known input (100), but missing input might supply the rest.
+        tx = spend(
+            [(self.cb_id, 0, self.alice), ('aa' * 32, 0, self.alice)],
+            [(self.bob.pubkey, 10 ** 9)],
+        )
+        self.assertEqual(validate_transaction(tx, self.db, missing_ok=True), ['aa' * 32])
+
 
 if __name__ == '__main__':
     unittest.main()

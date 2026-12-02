@@ -6,7 +6,7 @@ import logging
 import time
 from typing import Any, Optional, Tuple
 
-from blocks import execute_block, has_valid_pow, validate_block_header
+from blocks import execute_block, has_valid_pow, validate_block_header, validate_block_partial
 from objects import KermaError, object_id, validate_transaction
 from pending import INVALID, UNFINDABLE, VALID, PendingObjects
 from protocol import serialize_canonical_json, validate_message
@@ -399,22 +399,7 @@ class ConnectionHandler:
         result (stored + gossiped, or an error) is reported later.
         """
         validate_block_header(block, oid, time.time())
-
-        previd = block['previd']
-        parent = self.object_db.get(previd)
-        if parent is not None:
-            # Checks that are already possible with the known parent.
-            if parent.get('type') != 'block':
-                raise KermaError('INVALID_FORMAT', f'previd {previd} does not refer to a block')
-            if block['created'] <= parent['created']:
-                raise KermaError(
-                    'INVALID_BLOCK_TIMESTAMP',
-                    f'created {block["created"]} is not later than the parent ({parent["created"]})',
-                )
-
-        missing = [] if parent is not None else [previd]
-        missing += [t for t in dict.fromkeys(block['txids'])
-                    if t != previd and not self.object_db.has(t)]
+        missing = validate_block_partial(block, self.object_db)
         if not missing:
             await self._finish_block(block, oid)
             return

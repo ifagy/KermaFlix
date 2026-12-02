@@ -95,11 +95,12 @@ def spend(inputs, outputs) -> dict:
 
 
 class DictDB:
-    """In-memory stand-in for ObjectDB (only get() is needed for validation)."""
+    """In-memory stand-in for ObjectDB."""
 
     def __init__(self, *objs):
         from objects import object_id
         self.data = {object_id(o): o for o in objs}
+        self.states = {}
 
     def get(self, oid):
         return self.data.get(oid)
@@ -108,6 +109,15 @@ class DictDB:
         from objects import object_id
         for o in objs:
             self.data[object_id(o)] = o
+
+    def set_block_state(self, block, height, utxo=()):
+        from objects import object_id
+        oid = object_id(block)
+        self.data[oid] = block
+        self.states[oid] = (height, set(utxo))
+
+    def get_block_state(self, oid):
+        return self.states.get(oid)
 
 
 # ---------- Blocks (Task 3) ----------

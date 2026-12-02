@@ -201,8 +201,7 @@ def handshake():
 
 def read_peers(c):
     """Read a peers message, validate its structure and return the peer list."""
-    msg = c.read_msg()
-    check(msg.get('type') == 'peers', f'expected peers message, got {msg}')
+    msg = read_type(c, 'peers')
     check(set(msg) == {'type', 'peers'}, f'unexpected keys in peers message: {msg}')
     peers = msg['peers']
     check(isinstance(peers, list) and len(peers) <= 30, f'invalid peers list: {peers}')
@@ -220,8 +219,7 @@ def request_peers(c):
 
 def expect_error(c, name):
     """Assert that the node sends the given error (with a msg) and closes the connection."""
-    msg = c.read_msg()
-    check(msg.get('type') == 'error', f'expected error message, got {msg}')
+    msg = read_type(c, 'error')
     check(msg.get('name') == name, f'expected {name}, got {msg}')
     check(isinstance(msg.get('msg'), str) and msg['msg'], f'error has no msg key: {msg}')
     c.expect_closed()
@@ -505,6 +503,15 @@ def expect_ihave(c, oid, timeout=3.0):
             return
 
 
+def expect_getobject(c, oid, timeout=3.0):
+    """Assert that a getobject for oid arrives and return it."""
+    deadline = time.time() + timeout
+    while True:
+        msg = read_type(c, 'getobject', max(0.01, deadline - time.time()))
+        if msg.get('objectid') == oid:
+            return msg
+
+
 def expect_no_ihave(c, oid, timeout=1.0):
     """Assert that no ihaveobject for oid arrives within timeout."""
     deadline = time.time() + timeout
@@ -589,8 +596,7 @@ def test_ihaveobject_triggers_getobject():
     c = handshake()
     oid = object_id({'random': random.random()})
     c.send_json({'type': 'ihaveobject', 'objectid': oid})
-    msg = read_type(c, 'getobject')
-    check(msg == {'type': 'getobject', 'objectid': oid}, f'unexpected getobject: {msg}')
+    expect_getobject(c, oid)
 
 
 def test_ihaveobject_known_object_not_requested():
@@ -598,8 +604,14 @@ def test_ihaveobject_known_object_not_requested():
     c = handshake()
     c.send_json({'type': 'ihaveobject', 'objectid': GENESIS_ID})
     c.send(GETPEERS)
-    msg = c.read_msg()  # the next message must be the peers reply, not a getobject
-    check(msg.get('type') == 'peers', f'expected only a peers reply, got {msg}')
+    while True:
+        msg = c.read_msg()
+        check(
+            not (msg.get('type') == 'getobject' and msg.get('objectid') == GENESIS_ID),
+            f'known object was requested: {msg}',
+        )
+        if msg.get('type') == 'peers':
+            break
 
 
 def test_getobject_unknown():
@@ -694,8 +706,7 @@ def test_unknown_outpoint_is_fetched():
     cb = new_coinbase(w)
     tx = signed_tx([(object_id(cb), 0, w)], [(w.pubkey, 1)])
     send_object(g1, tx)
-    req = read_type(g1, 'getobject')
-    check(req.get('objectid') == object_id(cb), f'expected getobject for the input, got {req}')
+    expect_getobject(g1, object_id(cb))
     send_object(g1, cb)
     expect_ihave(g2, object_id(tx))
 
@@ -851,8 +862,7 @@ def test_block_fetches_missing_transaction():
     b1_id = object_id(b1)
 
     send_object(g1, b1)
-    req = read_type(g1, 'getobject')
-    check(req == {'type': 'getobject', 'objectid': cb_id}, f'expected getobject for {cb_id}, got {req}')
+    expect_getobject(g1, cb_id)
     send_object(g1, cb)
 
     expect_ihave(g2, b1_id)
@@ -878,8 +888,7 @@ def test_block_with_invalid_fetched_tx_gives_invalid_ancestry():
     b2_id = object_id(b2)
 
     send_object(g1, b2)
-    req = read_type(g1, 'getobject')
-    check(req['objectid'] == bad_tx_id, f'expected getobject for {bad_tx_id}, got {req}')
+    expect_getobject(g1, bad_tx_id)
     send_object(g1, bad_tx)
 
     err1 = read_type(g1, 'error')
@@ -899,8 +908,7 @@ def test_block_unknown_parent_is_fetched():
     b1 = make_block([], created=int(time.time()) - 100)
     b2 = make_block([], previd=object_id(b1), created=b1['created'] + 1)
     send_object(g1, b2)
-    req = read_type(g1, 'getobject')
-    check(req.get('objectid') == object_id(b1), f'expected getobject for the parent, got {req}')
+    expect_getobject(g1, object_id(b1))
     send_object(g1, b1)
     expect_ihave(g2, object_id(b2))
 
@@ -975,8 +983,7 @@ def test_block_missing_tx_timeout_unfindable():
     missing_txid = object_id({'nonexistent': random.random()})
     b = make_block([missing_txid])
     send_object(g1, b)
-    req = read_type(g1, 'getobject')
-    check(req == {'type': 'getobject', 'objectid': missing_txid}, f'unexpected getobject: {req}')
+    expect_getobject(g1, missing_txid)
     err = read_type(g1, 'error', timeout=7.0)
     check(err.get('name') == 'UNFINDABLE_OBJECT', f'expected UNFINDABLE_OBJECT, got {err}')
     request_peers(g1)  # connection stays open
@@ -1176,8 +1183,7 @@ def test_chaintip_messages():
     request_peers(g2)
     b = make_block([], created=int(time.time()) - 50)
     g1.send_json({'type': 'chaintip', 'blockid': object_id(b)})
-    req = read_type(g2, 'getobject')
-    check(req.get('objectid') == object_id(b), f'expected getobject for the chain tip, got {req}')
+    expect_getobject(g2, object_id(b))
 
     c = handshake()
     _, cb, cb_id = stored_coinbase(c)
