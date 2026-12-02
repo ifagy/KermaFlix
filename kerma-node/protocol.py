@@ -29,6 +29,8 @@ ALLOWED_KEYS = {
     'getobject': {'type', 'objectid'},
     'ihaveobject': {'type', 'objectid'},
     'object': {'type', 'object'},
+    'getchaintip': {'type'},
+    'chaintip': {'type', 'blockid'},
 }
 
 MAX_PEERS_PER_MESSAGE = 30
@@ -108,6 +110,11 @@ def validate_message(msg: Any) -> Tuple[bool, str, str]:
         objectid = msg.get('objectid')
         if not isinstance(objectid, str) or not OBJECTID_RE.fullmatch(objectid):
             return False, 'INVALID_FORMAT', 'Missing or invalid objectid'
+
+    elif msg_type == 'chaintip':
+        blockid = msg.get('blockid')
+        if not isinstance(blockid, str) or not OBJECTID_RE.fullmatch(blockid):
+            return False, 'INVALID_FORMAT', 'Missing or invalid blockid'
 
     elif msg_type == 'object':
         # The object itself is validated by the object handling logic.

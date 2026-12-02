@@ -44,7 +44,15 @@ class ObjectDB:
         )
         self.conn.commit()
         assert object_id(GENESIS_BLOCK) == GENESIS_ID, 'genesis block id mismatch'
+        # Tip of the longest chain of valid blocks (on equal height the first one wins).
+        self.tip_id: str = GENESIS_ID
+        self.tip_height: int = 0
         self.put_block(GENESIS_BLOCK, 0, set())
+        row = self.conn.execute(
+            'SELECT blockid, height FROM block_state ORDER BY height DESC, rowid ASC LIMIT 1'
+        ).fetchone()
+        if row is not None:
+            self.tip_id, self.tip_height = row[0], row[1]
         logger.info(f'Object database {self.path} contains {self.count()} objects')
 
     def has(self, oid: str) -> bool:
@@ -78,14 +86,23 @@ class ObjectDB:
     def put_block(
             self, block: Dict[str, Any], height: int, utxo: Set[Tuple[str, int]]
     ) -> str:
-        """Store a validated block together with its height and UTXO set (atomically)."""
+        """Store a validated block together with its height and UTXO set (atomically).
+
+        Updates the chain tip if the block is higher than the current tip.
+        """
         oid = self._insert(block)
         self.conn.execute(
             'INSERT OR IGNORE INTO block_state (blockid, height, utxo) VALUES (?, ?, ?)',
             (oid, height, json.dumps(sorted([t, i] for t, i in utxo))),
         )
         self.conn.commit()
+        if height > self.tip_height:
+            self.tip_id, self.tip_height = oid, height
         return oid
+
+    def get_chaintip(self) -> Tuple[str, int]:
+        """Return (blockid, height) of the tip of the longest valid chain."""
+        return self.tip_id, self.tip_height
 
     def get_block_state(self, blockid: str) -> Optional[Tuple[int, Set[Tuple[str, int]]]]:
         """Return (height, UTXO set after the block) for a stored block, or None."""

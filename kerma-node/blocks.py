@@ -67,10 +67,11 @@ def has_valid_pow(blockid: str) -> bool:
     return int(blockid, 16) < int(TARGET, 16)
 
 
-def validate_block_header(block: Any, blockid: str) -> None:
-    """Checks that need no other objects: syntax, target, proof-of-work and genesis.
+def validate_block_header(block: Any, blockid: str, now: Optional[float] = None) -> None:
+    """Checks that need no other objects: syntax, target, proof-of-work, genesis
+    and (if now is given) a timestamp in the future.
 
-    Raises INVALID_FORMAT, INVALID_BLOCK_POW or INVALID_GENESIS.
+    Raises INVALID_FORMAT, INVALID_BLOCK_POW, INVALID_GENESIS or INVALID_BLOCK_TIMESTAMP.
     """
     validate_block_syntax(block)
     if block['T'] != TARGET:
@@ -79,6 +80,8 @@ def validate_block_header(block: Any, blockid: str) -> None:
         raise KermaError('INVALID_BLOCK_POW', f'Block {blockid} does not meet the mining target')
     if block['previd'] is None and blockid != GENESIS_ID:
         raise KermaError('INVALID_GENESIS', f'Block {blockid} has previd null but is not the genesis block')
+    if now is not None and block['created'] > now:
+        raise KermaError('INVALID_BLOCK_TIMESTAMP', f'created {block["created"]} is in the future')
 
 
 # ---------- Execution ----------

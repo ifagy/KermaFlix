@@ -54,6 +54,13 @@ class ObjectMessageValidationTest(unittest.TestCase):
                     {'type': 'chaintip', 'blockid': OID}, {'type': 'mempool', 'txids': []}):
             self.assertValid(msg)
 
+    def test_invalid_chaintip_messages(self):
+        for msg in ({'type': 'chaintip'}, {'type': 'chaintip', 'blockid': 'xyz'},
+                    {'type': 'chaintip', 'blockid': OID.upper()},
+                    {'type': 'chaintip', 'blockid': OID, 'extra': 1},
+                    {'type': 'getchaintip', 'blockid': OID}):
+            self.assertInvalid(msg)
+
 
 class JsonParsingTest(unittest.TestCase):
     def test_parses_valid_json(self):

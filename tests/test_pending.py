@@ -87,6 +87,21 @@ class PendingObjectsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events, ['INVALID_ANCESTRY', 'fail returned'])
         await task
 
+    async def test_received_objects_may_validate_after_fetch_timeout(self):
+        task = asyncio.ensure_future(self.p.wait_all([A], 0.1))
+        await asyncio.sleep(0)
+        self.p.start(A)              # received in time ...
+        await asyncio.sleep(0.3)     # ... but validated after the fetch timeout
+        self.assertFalse(task.done())
+        self.p.resolve(A, VALID)
+        await asyncio.wait_for(task, 1)
+
+    async def test_validation_timeout_after_receiving(self):
+        self.p.start(A)
+        with self.assertRaises(KermaError) as ctx:
+            await self.p.wait_all([A], 0.05, validation_timeout=0.1)
+        self.assertEqual(ctx.exception.name, 'UNFINDABLE_OBJECT')
+
     async def test_multiple_waiters_for_same_object(self):
         t1 = asyncio.ensure_future(self.p.wait_all([A], 2))
         t2 = asyncio.ensure_future(self.p.wait_all([A], 2))

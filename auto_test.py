@@ -187,6 +187,8 @@ def connect():
     check(canonical(hello) == raw, f'hello is not canonical JSON: {raw!r}')
     second = c.read_msg()
     check(second == {'type': 'getpeers'}, f'hello must be followed by getpeers, got {second}')
+    third = c.read_msg()
+    check(third == {'type': 'getchaintip'}, f'getpeers must be followed by getchaintip, got {third}')
     return c
 
 
@@ -387,9 +389,8 @@ def test_reconnect():
 def test_ignored_valid_messages():
     """Valid message types that are not handled yet are ignored without closing the connection."""
     c = handshake()
-    c.send(b'{"type":"getchaintip"}\n')
     c.send(b'{"type":"getmempool"}\n')
-    c.send(b'{"type":"chaintip","blockid":"00"}\n')
+    c.send(b'{"type":"mempool","txids":[]}\n')
     c.send(b'{"type":"error","name":"INVALID_FORMAT","msg":"test"}\n')
     request_peers(c)
 
@@ -685,15 +686,29 @@ def test_invalid_transactions_rejected_and_not_gossiped():
         g2.close()
 
 
-def test_unknown_outpoint_keeps_connection():
-    """A transaction spending an unknown object gives UNKNOWN_OBJECT without closing."""
+def test_unknown_outpoint_is_fetched():
+    """A transaction spending an unknown transaction makes the node fetch it, then validate."""
+    g1, g2 = handshake(), handshake()
+    request_peers(g2)
+    w = Wallet()
+    cb = new_coinbase(w)
+    tx = signed_tx([(object_id(cb), 0, w)], [(w.pubkey, 1)])
+    send_object(g1, tx)
+    req = read_type(g1, 'getobject')
+    check(req.get('objectid') == object_id(cb), f'expected getobject for the input, got {req}')
+    send_object(g1, cb)
+    expect_ihave(g2, object_id(tx))
+
+
+def test_unknown_outpoint_unfindable():
+    """A transaction spending an unavailable object gives UNFINDABLE_OBJECT after 5s (slow)."""
     g1, g2 = handshake(), handshake()
     request_peers(g2)
     w = Wallet()
     tx = signed_tx([('ee' * 32, 0, w)], [(w.pubkey, 1)])
     send_object(g1, tx)
-    msg = read_type(g1, 'error')
-    check(msg.get('name') == 'UNKNOWN_OBJECT', f'expected UNKNOWN_OBJECT, got {msg}')
+    msg = read_type(g1, 'error', timeout=8.0)
+    check(msg.get('name') == 'UNFINDABLE_OBJECT', f'expected UNFINDABLE_OBJECT, got {msg}')
     request_peers(g1)
     expect_no_ihave(g2, object_id(tx))
 
@@ -720,7 +735,7 @@ TASK2_TESTS = [
     test_getobject_unknown,
     test_invalid_object_messages,
     test_invalid_transactions_rejected_and_not_gossiped,
-    test_unknown_outpoint_keeps_connection,
+    test_unknown_outpoint_is_fetched,
     test_known_object_not_gossiped_again,
 ]
 
@@ -877,16 +892,17 @@ def test_block_with_invalid_fetched_tx_gives_invalid_ancestry():
     expect_no_ihave(g2, b2_id)
 
 
-def test_block_unknown_parent_gives_unknown_object():
-    """A block whose parent is not known gives UNKNOWN_OBJECT without closing."""
+def test_block_unknown_parent_is_fetched():
+    """A block whose parent is not known makes the node fetch the parent, then validate."""
     g1, g2 = handshake(), handshake()
     request_peers(g2)
-    b = make_block([], previd='ee' * 32)
-    send_object(g1, b)
-    err = read_type(g1, 'error')
-    check(err.get('name') == 'UNKNOWN_OBJECT', f'expected UNKNOWN_OBJECT, got {err}')
-    request_peers(g1)
-    expect_no_ihave(g2, object_id(b))
+    b1 = make_block([], created=int(time.time()) - 100)
+    b2 = make_block([], previd=object_id(b1), created=b1['created'] + 1)
+    send_object(g1, b2)
+    req = read_type(g1, 'getobject')
+    check(req.get('objectid') == object_id(b1), f'expected getobject for the parent, got {req}')
+    send_object(g1, b1)
+    expect_ihave(g2, object_id(b2))
 
 
 def test_invalid_blocks_rejected_and_not_gossiped():
@@ -972,8 +988,212 @@ TASK3_TESTS = [
     test_valid_block_gossiped,
     test_block_fetches_missing_transaction,
     test_block_with_invalid_fetched_tx_gives_invalid_ancestry,
-    test_block_unknown_parent_gives_unknown_object,
+    test_block_unknown_parent_is_fetched,
     test_invalid_blocks_rejected_and_not_gossiped,
+]
+
+
+# ---------------------------------------------------------------------------
+# Task 4: recursive object fetching and the longest chain rule
+# ---------------------------------------------------------------------------
+
+def get_chaintip(c):
+    c.send_json({'type': 'getchaintip'})
+    msg = read_type(c, 'chaintip')
+    check(set(msg) == {'type', 'blockid'}, f'unexpected keys in chaintip message: {msg}')
+    return msg['blockid']
+
+
+def serve_until(c, objects, done, timeout=15.0):
+    """Answer the node's getobject requests on c from objects (oid -> obj).
+
+    Returns the list of error messages received; stops when done(msg) is true
+    for a received message, when the connection closes or after timeout seconds.
+    """
+    errors = []
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            msg = c.read_msg(max(0.01, deadline - time.time()))
+        except TimeoutError:
+            break
+        except ConnectionClosed:
+            break
+        if msg.get('type') == 'getobject' and msg.get('objectid') in objects:
+            send_object(c, objects[msg['objectid']])
+        elif msg.get('type') == 'error':
+            errors.append(msg.get('name'))
+        if done(msg):
+            break
+    return errors
+
+
+def build_chain(length, parent=None, wallet=None, first_height=1, start_created=None):
+    """A chain of blocks with one coinbase each: list of (coinbase, block)."""
+    wallet = wallet or Wallet()
+    prev_id = GENESIS_ID if parent is None else object_id(parent)
+    created = start_created or int(time.time()) - 10 * (length + 5)
+    chain = []
+    for i in range(length):
+        cb = {'type': 'transaction', 'height': first_height + i,
+              'outputs': [{'pubkey': wallet.pubkey, 'value': BLOCK_REWARD}]}
+        created += 5
+        b = make_block([object_id(cb)], previd=prev_id, created=created)
+        chain.append((cb, b))
+        prev_id = object_id(b)
+    return chain
+
+
+def test_chain_tip_first_is_fetched_recursively():
+    """A chain sent tip-first is fetched recursively, validated and becomes the chain tip."""
+    g1, g2 = handshake(), handshake()
+    request_peers(g2)
+    chain = build_chain(8)
+    objects = {object_id(o): o for pair in chain for o in pair}
+    tip_id = object_id(chain[-1][1])
+    send_object(g1, chain[-1][1])
+    errors = serve_until(
+        g1, objects, lambda m: m.get('type') == 'ihaveobject' and m.get('objectid') == tip_id)
+    check(not errors, f'unexpected errors: {errors}')
+    check(get_object(g2, tip_id) == chain[-1][1], 'tip block was not stored')
+
+
+def _invalid_chain_cases():
+    """(description, objects served by the grader, block sent, accepted errors)."""
+    w = Wallet()
+    base = build_chain(2, wallet=w)
+    objs = [o for pair in base for o in pair]
+    last = base[-1][1]
+    cases = []
+
+    # (b) non-increasing timestamps
+    b3 = make_block([], previd=object_id(last), created=last['created'])
+    b4 = make_block([], previd=object_id(b3), created=last['created'] + 5)
+    cases.append(('non-increasing timestamps', objs + [b3], b4, {'INVALID_BLOCK_TIMESTAMP', 'INVALID_ANCESTRY'}))
+
+    # (c) a block in the year 2077 (3376684800 = 2077-01-01)
+    b3 = make_block([], previd=object_id(last), created=3376684800)
+    b4 = make_block([], previd=object_id(b3), created=3376684801)
+    cases.append(('block in 2077', objs + [b3], b4, {'INVALID_BLOCK_TIMESTAMP', 'INVALID_ANCESTRY'}))
+
+    # (d) invalid proof-of-work in one of the blocks
+    b3 = unmine_block(make_block([], previd=object_id(last), created=last['created'] + 5, do_mine=False))
+    b4 = make_block([], previd=object_id(b3), created=last['created'] + 10)
+    cases.append(('invalid pow in chain', objs + [b3], b4, {'INVALID_BLOCK_POW', 'INVALID_ANCESTRY'}))
+
+    # (e) a different genesis (valid PoW, previd null)
+    fake_genesis = make_block([], previd=None, created=GENESIS_CREATED + 5)
+    b1 = make_block([], previd=object_id(fake_genesis), created=GENESIS_CREATED + 10)
+    cases.append(('different genesis', [fake_genesis], b1, {'INVALID_GENESIS', 'INVALID_ANCESTRY'}))
+
+    # (f) incorrect height in a coinbase transaction
+    bad_cb = {'type': 'transaction', 'height': 7, 'outputs': [{'pubkey': w.pubkey, 'value': BLOCK_REWARD}]}
+    b3 = make_block([object_id(bad_cb)], previd=object_id(last), created=last['created'] + 5)
+    b4 = make_block([], previd=object_id(b3), created=last['created'] + 10)
+    cases.append(('wrong coinbase height', objs + [bad_cb, b3], b4, {'INVALID_BLOCK_COINBASE', 'INVALID_ANCESTRY'}))
+
+    # (g) a double-spending transaction (output spent in block 3 and again in block 4)
+    cb1_id = object_id(base[0][0])
+    tx1 = signed_tx([(cb1_id, 0, w)], [(w.pubkey, 10)])
+    tx2 = signed_tx([(cb1_id, 0, w)], [(w.pubkey, 20)])
+    b3 = make_block([object_id(tx1)], previd=object_id(last), created=last['created'] + 5)
+    b4 = make_block([object_id(tx2)], previd=object_id(b3), created=last['created'] + 10)
+    b5 = make_block([], previd=object_id(b4), created=last['created'] + 15)
+    cases.append(('double spend', objs + [tx1, b3, tx2, b4], b5, {'INVALID_TX_OUTPOINT', 'INVALID_ANCESTRY'}))
+
+    # (h) a transaction spending an output that does not exist
+    tx = signed_tx([(cb1_id, 3, w)], [(w.pubkey, 10)])
+    b3 = make_block([object_id(tx)], previd=object_id(last), created=last['created'] + 5)
+    b4 = make_block([], previd=object_id(b3), created=last['created'] + 10)
+    cases.append(('nonexistent output', objs + [tx, b3], b4, {'INVALID_TX_OUTPOINT', 'INVALID_ANCESTRY'}))
+    return cases
+
+
+def test_invalid_chains_rejected():
+    """Invalid blockchains (Task 4 test cases b-h) give an error and are not gossiped/stored."""
+    for desc, objs, tip, accepted in _invalid_chain_cases():
+        g1, g2 = handshake(), handshake()
+        request_peers(g2)
+        objects = {object_id(o): o for o in objs}
+        tip_id = object_id(tip)
+        send_object(g1, tip)
+        errors = serve_until(g1, objects, lambda m: m.get('type') == 'error', timeout=10.0)
+        try:
+            check(errors and errors[0] in accepted, f'expected one of {sorted(accepted)}, got {errors}')
+            expect_no_ihave(g2, tip_id)
+            g2.send_json({'type': 'getobject', 'objectid': tip_id})
+            msg = read_type(g2, 'error')
+            check(msg.get('name') == 'UNKNOWN_OBJECT', f'invalid block was stored: {msg}')
+        except AssertionError as e:
+            raise AssertionError(f'{desc}: {e}')
+        g1.close()
+        g2.close()
+
+
+def test_unavailable_parent_unfindable():
+    """(a) A blockchain pointing to an unavailable block gives UNFINDABLE_OBJECT (slow)."""
+    g1, g2 = handshake(), handshake()
+    request_peers(g2)
+    b = make_block([], previd=object_id({'nonexistent': random.random()}))
+    send_object(g1, b)
+    err = read_type(g1, 'error', timeout=8.0)
+    check(err.get('name') == 'UNFINDABLE_OBJECT', f'expected UNFINDABLE_OBJECT, got {err}')
+    expect_no_ihave(g2, object_id(b))
+    g2.send_json({'type': 'getobject', 'objectid': object_id(b)})
+    check(read_type(g2, 'error').get('name') == 'UNKNOWN_OBJECT', 'unfindable block was stored')
+
+
+def test_longest_chain_rule():
+    """getchaintip returns the tip of the longest chain; a longer fork takes over."""
+    c = handshake()
+    tip_id = get_chaintip(c)
+    tip = get_object(c, tip_id)
+    now = int(time.time())
+    base = max(tip['created'], now - 200)
+
+    def send_chain(parent, n, start):
+        blocks, prev = [], parent
+        for i in range(n):
+            b = make_block([], previd=object_id(prev), created=start + i + 1)
+            send_object(c, b)
+            blocks.append(b)
+            prev = b
+        check(get_object(c, object_id(prev)) == prev, 'chain was not stored')
+        return blocks
+
+    a = send_chain(tip, 2, base)
+    check(get_chaintip(c) == object_id(a[-1]), 'tip of the longer chain A expected')
+    b = send_chain(tip, 1, base + 10)
+    check(get_chaintip(c) == object_id(a[-1]), 'a shorter fork must not become the tip')
+    b += send_chain(b[-1], 2, base + 20)
+    check(get_chaintip(c) == object_id(b[-1]), 'the longer fork B must become the tip')
+    check(get_object(c, object_id(a[-1])) == a[-1], 'blocks of the old chain must be kept')
+
+
+def test_chaintip_messages():
+    """chaintip with an unknown block triggers getobject; non-block / bad PoW are rejected."""
+    g1, g2 = handshake(), handshake()
+    request_peers(g2)
+    b = make_block([], created=int(time.time()) - 50)
+    g1.send_json({'type': 'chaintip', 'blockid': object_id(b)})
+    req = read_type(g2, 'getobject')
+    check(req.get('objectid') == object_id(b), f'expected getobject for the chain tip, got {req}')
+
+    c = handshake()
+    _, cb, cb_id = stored_coinbase(c)
+    c.send_json({'type': 'chaintip', 'blockid': cb_id})
+    expect_error(c, 'INVALID_FORMAT')
+
+    c = handshake()
+    c.send_json({'type': 'chaintip', 'blockid': 'ff' * 32})
+    expect_error(c, 'INVALID_BLOCK_POW')
+
+
+TASK4_TESTS = [
+    test_chain_tip_first_is_fetched_recursively,
+    test_invalid_chains_rejected,
+    test_longest_chain_rule,
+    test_chaintip_messages,
 ]
 
 
@@ -1008,9 +1228,11 @@ def main():
         print(f'Cannot connect to {HOST}:{PORT} ({e}). Is the node running?')
         sys.exit(2)
 
-    tests = list(FAST_TESTS) + TASK2_TESTS + TASK3_TESTS
+    tests = list(FAST_TESTS) + TASK2_TESTS + TASK3_TESTS + TASK4_TESTS
     if '--slow' in sys.argv:
         tests.append(test_block_missing_tx_timeout_unfindable)
+        tests.append(test_unknown_outpoint_unfindable)
+        tests.append(test_unavailable_parent_unfindable)
         tests.append(test_handshake_timeout)
 
     failed = []

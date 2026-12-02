@@ -37,6 +37,7 @@ class Grader:
         g = cls(reader, writer)
         assert (await g.read())['type'] == 'hello'
         assert (await g.read())['type'] == 'getpeers'
+        assert (await g.read())['type'] == 'getchaintip'
         await g.send(HELLO)
         return g
 
@@ -267,16 +268,34 @@ class NodeIntegrationTest(unittest.IsolatedAsyncioTestCase):
     async def test_unknown_object_type_rejected(self):
         await self._expect_rejected({'type': 'banana'}, 'INVALID_FORMAT')
 
-    async def test_unknown_outpoint_keeps_connection_open(self):
-        alice = Wallet()
-        tx = spend([('ee' * 32, 0, alice)], [(alice.pubkey, 1)])
+    async def test_unknown_outpoint_is_fetched_then_unfindable(self):
+        import connection
+        old_timeout = connection.FETCH_TIMEOUT
+        connection.FETCH_TIMEOUT = 0.3
+        try:
+            alice = Wallet()
+            tx = spend([('ee' * 32, 0, alice)], [(alice.pubkey, 1)])
+            g1, g2 = await self.grader(), await self.grader()
+            await g1.send({'type': 'object', 'object': tx})
+            self.assertEqual((await g2.read_type('getobject'))['objectid'], 'ee' * 32)
+            msg = await g1.read_type('error')
+            self.assertEqual(msg['name'], 'UNFINDABLE_OBJECT')
+            self.assertTrue(await g1.is_alive())
+            await g2.expect_silence()
+            self.assertFalse(self.node.object_db.has(object_id(tx)))
+        finally:
+            connection.FETCH_TIMEOUT = old_timeout
+
+    async def test_unknown_outpoint_is_fetched_then_validated(self):
+        alice, bob = Wallet(), Wallet()
+        cb = coinbase(alice.pubkey, 100)
+        tx = spend([(object_id(cb), 0, alice)], [(bob.pubkey, 60)])
         g1, g2 = await self.grader(), await self.grader()
         await g1.send({'type': 'object', 'object': tx})
-        msg = await g1.read_type('error')
-        self.assertEqual(msg['name'], 'UNKNOWN_OBJECT')
-        self.assertTrue(await g1.is_alive())
-        await g2.expect_silence()
-        self.assertFalse(self.node.object_db.has(object_id(tx)))
+        self.assertEqual((await g1.read_type('getobject'))['objectid'], object_id(cb))
+        await g1.send({'type': 'object', 'object': cb})
+        got = {(await g2.read_type('ihaveobject'))['objectid'] for _ in range(2)}
+        self.assertEqual(got, {object_id(cb), object_id(tx)})
 
     async def test_spend_chain_is_accepted_and_gossiped(self):
         alice, bob = Wallet(), Wallet()
@@ -315,8 +334,8 @@ class NodeIntegrationTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_block_missing_tx_timeout_gives_unfindable_object(self):
         import connection
-        old_timeout = connection.TX_FETCH_TIMEOUT
-        connection.TX_FETCH_TIMEOUT = 0.3
+        old_timeout = connection.FETCH_TIMEOUT
+        connection.FETCH_TIMEOUT = 0.3
         try:
             g1, g2 = await self.grader(), await self.grader()
             await g1.send({'type': 'object', 'object': EXAMPLE_BLOCK})
@@ -332,7 +351,7 @@ class NodeIntegrationTest(unittest.IsolatedAsyncioTestCase):
             await g2.expect_silence(0.2)
             self.assertFalse(self.node.object_db.has(EXAMPLE_BLOCK_ID))
         finally:
-            connection.TX_FETCH_TIMEOUT = old_timeout
+            connection.FETCH_TIMEOUT = old_timeout
 
     async def test_block_with_invalid_fetched_tx_gives_invalid_ancestry(self):
         g1, g2 = await self.grader(), await self.grader()
@@ -360,15 +379,25 @@ class NodeIntegrationTest(unittest.IsolatedAsyncioTestCase):
         await g2.expect_silence(0.2)
         self.assertFalse(self.node.object_db.has(object_id(b2)))
 
-    async def test_block_unknown_parent_gives_unknown_object(self):
-        g1, g2 = await self.grader(), await self.grader()
-        block = make_block([], previd='ee' * 32)
-        await g1.send({'type': 'object', 'object': block})
-        err = await g1.read_type('error')
-        self.assertEqual(err['name'], 'UNKNOWN_OBJECT')
-        self.assertTrue(await g1.is_alive())
-        await g2.expect_silence(0.2)
-        self.assertFalse(self.node.object_db.has(object_id(block)))
+    async def test_block_unavailable_parent_gives_unfindable_object(self):
+        import connection
+        old_timeout = connection.FETCH_TIMEOUT
+        connection.FETCH_TIMEOUT = 0.3
+        try:
+            g1, g2 = await self.grader(), await self.grader()
+            block = make_block([], previd='ee' * 32)
+            await g1.send({'type': 'object', 'object': block})
+            self.assertEqual((await g1.read_type('getobject'))['objectid'], 'ee' * 32)
+            self.assertEqual((await g2.read_type('getobject'))['objectid'], 'ee' * 32)
+            err = await g1.read_type('error')
+            self.assertEqual(err['name'], 'UNFINDABLE_OBJECT')
+            self.assertTrue(await g1.is_alive())
+            await g2.expect_silence(0.2)
+            self.assertFalse(self.node.object_db.has(object_id(block)))
+            await g2.send({'type': 'getobject', 'objectid': object_id(block)})
+            self.assertEqual((await g2.read_type('error'))['name'], 'UNKNOWN_OBJECT')
+        finally:
+            connection.FETCH_TIMEOUT = old_timeout
 
     async def test_invalid_blocks_rejected_and_not_gossiped(self):
         alice, bob = Wallet(), Wallet()
@@ -449,12 +478,149 @@ class NodeIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(height, 2)
         self.assertEqual(utxo, {(object_id(cb2), 0), (object_id(tx1), 0), (object_id(tx1), 1)})
 
-    async def test_unhandled_message_types_still_ignored(self):
+    async def test_mempool_messages_still_ignored(self):
         g1 = await self.grader()
-        for msg in ({'type': 'getchaintip'}, {'type': 'getmempool'},
-                    {'type': 'chaintip', 'blockid': GENESIS_ID}, {'type': 'mempool', 'txids': []}):
+        for msg in ({'type': 'getmempool'}, {'type': 'mempool', 'txids': []}):
             await g1.send(msg)
         self.assertTrue(await g1.is_alive())
+
+    # ---------- Task 4: recursive fetching and longest chain ----------
+
+    def _chain(self, length, start=None, owner=None, first_height=1):
+        """Build a valid chain of blocks with one coinbase each: [(cb, block), ...]."""
+        owner = owner or Wallet()
+        prev_id, created = GENESIS_ID, GENESIS_CREATED
+        if start is not None:
+            prev_id, created = object_id(start), start['created']
+        chain = []
+        for i in range(length):
+            cb = coinbase(owner.pubkey, BLOCK_REWARD, height=first_height + i)
+            created += 10
+            b = make_block([object_id(cb)], previd=prev_id, created=created)
+            chain.append((cb, b))
+            prev_id = object_id(b)
+        return chain
+
+    async def _serve(self, g, objects, count=None):
+        """Answer getobject requests of the node on g with objects (dict oid -> obj)."""
+        served = 0
+        while count is None or served < count:
+            req = await g.read_type('getobject', timeout=3.0)
+            obj = objects.get(req['objectid'])
+            if obj is not None:
+                await g.send({'type': 'object', 'object': obj})
+                served += 1
+
+    async def test_getchaintip_returns_genesis_on_fresh_node(self):
+        g1 = await self.grader()
+        await g1.send({'type': 'getchaintip'})
+        self.assertEqual(await g1.read_type('chaintip'), {'type': 'chaintip', 'blockid': GENESIS_ID})
+
+    async def test_chain_sent_tip_first_is_fetched_recursively(self):
+        g1, g2 = await self.grader(), await self.grader()
+        chain = self._chain(6)
+        objects = {object_id(o): o for pair in chain for o in pair}
+        tip = chain[-1][1]
+        server = asyncio.ensure_future(self._serve(g1, objects))
+        try:
+            await g1.send({'type': 'object', 'object': tip})
+            for _ in range(60):
+                if self.node.object_db.has(object_id(tip)):
+                    break
+                await asyncio.sleep(0.1)
+        finally:
+            server.cancel()
+        self.assertTrue(self.node.object_db.has(object_id(tip)))
+        self.assertEqual(self.node.object_db.get_block_state(object_id(tip))[0], 6)
+        await g2.send({'type': 'getchaintip'})
+        self.assertEqual((await g2.read_type('chaintip'))['blockid'], object_id(tip))
+
+    async def test_invalid_ancestor_gives_invalid_ancestry(self):
+        g1, g2 = await self.grader(), await self.grader()
+        chain = self._chain(3)
+        # Middle block: coinbase with wrong height -> invalid; its child depends on it.
+        bad_cb = coinbase(Wallet().pubkey, BLOCK_REWARD, height=7)
+        b1 = chain[0][1]
+        bad_b2 = make_block([object_id(bad_cb)], previd=object_id(b1), created=b1['created'] + 10)
+        cb3 = coinbase(Wallet().pubkey, BLOCK_REWARD, height=3)
+        b3 = make_block([object_id(cb3)], previd=object_id(bad_b2), created=bad_b2['created'] + 10)
+        objects = {object_id(o): o for o in (chain[0][0], b1, bad_cb, bad_b2, cb3)}
+        server = asyncio.ensure_future(self._serve(g2, objects))
+        try:
+            await g1.send({'type': 'object', 'object': b3})
+            err = await g1.read_type('error', timeout=5.0)
+            self.assertEqual(err['name'], 'INVALID_ANCESTRY')
+        finally:
+            server.cancel()
+        self.assertTrue(self.node.object_db.has(object_id(b1)))
+        self.assertFalse(self.node.object_db.has(object_id(bad_b2)))
+        self.assertFalse(self.node.object_db.has(object_id(b3)))
+        await g1.expect_closed()  # INVALID_ANCESTRY is fatal
+        g3 = await self.grader()
+        await g3.send({'type': 'getchaintip'})
+        self.assertEqual((await g3.read_type('chaintip'))['blockid'], object_id(b1))
+        await g3.send({'type': 'getobject', 'objectid': object_id(b3)})
+        self.assertEqual((await g3.read_type('error'))['name'], 'UNKNOWN_OBJECT')
+
+    async def test_longest_chain_rule(self):
+        g1 = await self.grader()
+        short = self._chain(2)
+        long = self._chain(4)
+        for chain in (long, short):
+            for cb, b in chain:
+                await g1.send({'type': 'object', 'object': cb})
+                await g1.send({'type': 'object', 'object': b})
+        for _ in range(30):
+            if self.node.object_db.has(object_id(short[-1][1])):
+                break
+            await asyncio.sleep(0.05)
+        await g1.send({'type': 'getchaintip'})
+        self.assertEqual((await g1.read_type('chaintip'))['blockid'], object_id(long[-1][1]))
+        # A fork that becomes longer takes over, old blocks stay stored.
+        ext = self._chain(3, start=short[-1][1], first_height=3)
+        for cb, b in ext:
+            await g1.send({'type': 'object', 'object': cb})
+            await g1.send({'type': 'object', 'object': b})
+        for _ in range(30):
+            if self.node.object_db.has(object_id(ext[-1][1])):
+                break
+            await asyncio.sleep(0.05)
+        await g1.send({'type': 'getchaintip'})
+        self.assertEqual((await g1.read_type('chaintip'))['blockid'], object_id(ext[-1][1]))
+        self.assertTrue(self.node.object_db.has(object_id(long[-1][1])))
+
+    async def test_chaintip_unknown_block_is_requested(self):
+        g1, g2 = await self.grader(), await self.grader()
+        chain = self._chain(2)
+        tip_id = object_id(chain[-1][1])
+        await g1.send({'type': 'chaintip', 'blockid': tip_id})
+        self.assertEqual((await g2.read_type('getobject'))['objectid'], tip_id)
+
+    async def test_chaintip_known_non_block_is_invalid_format(self):
+        g1 = await self.grader()
+        await self._store(EXAMPLE_COINBASE)
+        await g1.send({'type': 'chaintip', 'blockid': EXAMPLE_COINBASE_ID})
+        self.assertEqual((await g1.read_type('error'))['name'], 'INVALID_FORMAT')
+        await g1.expect_closed()
+
+    async def test_chaintip_bad_pow_is_invalid_block_pow(self):
+        g1 = await self.grader()
+        await g1.send({'type': 'chaintip', 'blockid': 'ff' * 32})
+        self.assertEqual((await g1.read_type('error'))['name'], 'INVALID_BLOCK_POW')
+        await g1.expect_closed()
+
+    async def test_chaintip_survives_restart(self):
+        g1 = await self.grader()
+        for cb, b in self._chain(2):
+            await g1.send({'type': 'object', 'object': cb})
+            await g1.send({'type': 'object', 'object': b})
+        await g1.send({'type': 'getchaintip'})
+        tip = (await g1.read_type('chaintip'))['blockid']
+        await self.stop_node()
+        await self.start_node()
+        g2 = await self.grader()
+        await g2.send({'type': 'getchaintip'})
+        self.assertEqual((await g2.read_type('chaintip'))['blockid'], tip)
 
     async def test_object_before_hello_is_invalid_handshake(self):
         reader, writer = await asyncio.open_connection('127.0.0.1', self.port)

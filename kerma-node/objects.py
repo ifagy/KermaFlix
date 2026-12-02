@@ -4,7 +4,7 @@ import copy
 import hashlib
 import json
 import re
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -167,8 +167,14 @@ def verify_signature(pubkey_hex: str, sig_hex: str, payload: bytes) -> bool:
 
 # ---------- Semantic validation ----------
 
-def validate_transaction(tx: Any, object_db) -> None:
-    """Fully validate a transaction against the object database.
+def validate_transaction(tx: Any, object_db, missing_ok: bool = False) -> List[str]:
+    """Validate a transaction against the object database.
+
+    With missing_ok=False the transaction is validated fully and an unknown
+    referenced transaction raises UNKNOWN_OBJECT. With missing_ok=True all checks
+    that are possible with the known inputs are performed (signatures of known
+    inputs, output indices); the ids of unknown referenced objects are returned
+    instead, and the conservation check is skipped while inputs are missing.
 
     Raises KermaError with the matching error name:
       INVALID_FORMAT          - malformed transaction, or an outpoint references a non-transaction
@@ -180,7 +186,7 @@ def validate_transaction(tx: Any, object_db) -> None:
     """
     validate_transaction_syntax(tx)
     if is_coinbase(tx):
-        return
+        return []
 
     # The same outpoint must not be used twice within one transaction.
     seen = set()
@@ -195,12 +201,17 @@ def validate_transaction(tx: Any, object_db) -> None:
 
     payload = signing_payload(tx)
     input_sum = 0
+    missing: List[str] = []
     for i, inp in enumerate(tx['inputs']):
         txid = inp['outpoint']['txid']
         index = inp['outpoint']['index']
 
         prev = object_db.get(txid)
         if prev is None:
+            if missing_ok:
+                if txid not in missing:
+                    missing.append(txid)
+                continue
             raise KermaError('UNKNOWN_OBJECT', f'Input {i} references unknown object {txid}')
         if prev.get('type') != 'transaction':
             raise _format_error(f'Input {i} references {txid}, which is not a transaction')
@@ -215,9 +226,12 @@ def validate_transaction(tx: Any, object_db) -> None:
             raise KermaError('INVALID_TX_SIGNATURE', f'Input {i}: signature is not valid')
         input_sum += output['value']
 
+    if missing:
+        return missing
     output_sum = sum(out['value'] for out in tx['outputs'])
     if output_sum > input_sum:
         raise KermaError(
             'INVALID_TX_CONSERVATION',
             f'Outputs ({output_sum}) exceed inputs ({input_sum})',
         )
+    return []

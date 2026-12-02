@@ -1,11 +1,12 @@
-# Kerma Node - Task 3
+# Kerma Node - Task 4
 
 Python implementation of a Kerma blockchain node for *Introduction to Blockchain
 Technologies* (WS2026/27). This submission covers **Task 1** (networking core, handshake,
 peer discovery), **Task 2** (object database, object exchange, gossiping, transaction
 validation) and **Task 3** (block validation, missing transaction fetching, coinbase
-validation, transaction execution and per-block UTXO sets). Chain tip tracking, recursive
-block fetching and the mempool are not part of these tasks.
+validation, transaction execution and per-block UTXO sets) and **Task 4** (recursive object
+fetching and the longest chain rule). Only the mempool is not implemented yet
+(`getmempool` and `mempool` are ignored).
 
 ## Features
 
@@ -20,8 +21,8 @@ block fetching and the mempool are not part of these tasks.
   invalid versions and invalid peer addresses; every error message contains a `msg` explanation
 - Peer discovery: hard-coded bootstrap peer, persistent peer list, outbound connections
   to a limited number of known peers
-- Valid message types that are not needed yet (`getchaintip`, `chaintip`, `getmempool`,
-  `mempool`) are ignored and keep the connection open
+- Valid message types that are not needed yet (`getmempool`, `mempool`) are ignored and
+  keep the connection open
 
 ### Task 2
 
@@ -78,6 +79,32 @@ block fetching and the mempool are not part of these tasks.
     to spend from earlier non-coinbase transactions)
   - Valid blocks are stored atomically with their resulting UTXO set and gossiped via
     `ihaveobject` to all connected peers
+
+### Task 4
+
+- **Recursive object fetching (`connection.py`, `pending.py`)**
+  - Every object that references unknown objects (a block's parent or transactions, a
+    transaction's inputs) is put on hold. All unknown objects are requested at once with
+    `getobject` from all connected peers, and the fetched objects are validated the same way,
+    so whole chains are downloaded recursively down to known blocks or the genesis block.
+  - Before fetching, all checks that are already possible are done: syntax, target, PoW,
+    genesis rule, timestamps in the future; with a known parent also `parent.created < created`;
+    for transactions output indices and signatures of the known inputs.
+  - Waiting has two phases: each unknown object must be **received** within `5` seconds
+    (otherwise `UNFINDABLE_OBJECT`); after that, its **validation** may take longer, because it
+    may itself wait for its own ancestors (safety limit `300` seconds).
+  - If an object turns out to be invalid, all objects that (transitively) depend on it fail with
+    `INVALID_ANCESTRY`; if one is not found, they fail with `UNFINDABLE_OBJECT`. Failed objects
+    are neither stored nor gossiped.
+- **Longest chain rule (`object_db.py`)**
+  - The database keeps the tip of the longest chain of valid blocks (the first block seen wins
+    on equal height); it is restored from the `block_state` table on startup. Valid blocks are
+    never removed, even if they leave the longest chain.
+  - After `hello` and `getpeers` the node sends `getchaintip`.
+  - `getchaintip` is answered with `chaintip` (blockid of the current tip).
+  - `chaintip` with an unknown block id: the block is requested from all peers (which triggers
+    validation of the whole chain). A known non-block gives `INVALID_FORMAT`, a block id above
+    the target gives `INVALID_BLOCK_POW` (both close the connection).
 
 ## Project layout
 
@@ -152,8 +179,8 @@ python -m unittest discover -s tests -v
 Start the node first, then run from the project root:
 
 ```bash
-python auto_test.py            # fast tests (Task 1 + Task 2 + Task 3)
-python auto_test.py --slow     # additionally tests 5s tx timeout and 20s handshake timeout
+python auto_test.py            # fast tests (Task 1 - Task 4)
+python auto_test.py --slow     # additionally tests the 5s fetch timeouts and the 20s handshake timeout
 ```
 
 ## Creating the submission archive
